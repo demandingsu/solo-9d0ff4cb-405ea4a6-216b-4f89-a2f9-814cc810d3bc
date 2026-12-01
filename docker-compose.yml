@@ -1,0 +1,21 @@
+services:
+  ensemble:
+    build: .
+    image: keyboard-ensemble:local
+    container_name: keyboard-ensemble
+    ports:
+      - "8000:8000"
+    environment:
+      ENSEMBLE_TIMBRES: "${ENSEMBLE_TIMBRES:-grand-piano,electric-piano,strings,organ,synth-lead}"
+      ENSEMBLE_DEFAULT_TIMBRE: "${ENSEMBLE_DEFAULT_TIMBRE:-grand-piano}"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
