@@ -35,10 +35,32 @@ Every audit entry stores the commands emitted by that operation plus a
 snapshot of the sounding list right after it. ``replay_commands`` rebuilds the
 sounding voices from the command stream alone; comparing it with the stored
 snapshots proves the command stream is deterministic and replayable.
+
+Monitor takes
+-------------
+The synth's voice is shared, but a recording engineer monitoring *one*
+keyboard must hear that keyboard's own part: if two players press the same
+note and one releases first, the mix keeps sounding, yet that keyboard's
+monitor note must stop at its own key-up. The engine therefore keeps a
+per-keyboard timeline of accepted press/release events (with the timbre and
+velocity pinned at that keyboard's press, and including implicit releases on
+disconnect and same-id reconnect). A take compiles an accepted ``[start, end]``
+sequence range from that timeline:
+
+* notes this keyboard still holds after the start operation sound at 0 ms;
+* recorded events after the start operation up to the end operation follow in
+  acceptance order with millisecond offsets from the head;
+* any note still held at the end gets an extra ``note_off`` at the tail.
+
+The timeline is append-only and indexed (sequence-sorted events plus periodic
+held-state checkpoints), so compiling a take never rescans the whole session:
+head state costs at most one checkpoint interval, and the range is located by
+binary search. Compilation is read-only and deterministic for a given range.
 """
 
 from __future__ import annotations
 
+import bisect
 import copy
 import secrets
 import threading
@@ -47,6 +69,10 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 VoiceKey = Tuple[str, int]  # (timbre, note)
+
+# Per-keyboard event count between held-state checkpoints. Bounds the work of
+# reconstructing the state at an arbitrary start sequence.
+TAKE_CHECKPOINT_INTERVAL = 64
 
 
 class EnsembleError(Exception):
@@ -75,6 +101,16 @@ class UnknownTimbre(EnsembleError):
     error = "unknown_timbre"
 
 
+class UnknownKeyboard(EnsembleError):
+    http_status = 404
+    error = "unknown_keyboard"
+
+
+class InvalidRange(EnsembleError):
+    http_status = 400
+    error = "invalid_range"
+
+
 @dataclass
 class _KeyPress:
     """A key physically held by one connection, pinned to a timbre."""
@@ -101,6 +137,108 @@ class _Voice:
     note: int
     velocity: int
     holders: List[str] = field(default_factory=list)  # ordered connection tokens
+
+
+@dataclass
+class _TakeEvent:
+    """One sounding-relevant change for a single keyboard's monitor mix.
+
+    The event lives in that keyboard's own timeline, so the keyboard id is
+    implicit and nothing here changes when a connection token is superseded.
+    """
+
+    seq: int
+    type: str  # "note_on" | "note_off"
+    timbre: str
+    note: int
+    velocity: Optional[int]
+
+
+@dataclass
+class _HeldKey:
+    """A key the selected keyboard is holding at some point in the session."""
+
+    timbre: str
+    note: int
+    velocity: int
+    seq: int  # acceptance sequence that pressed it
+
+
+class _KeyboardTimeline:
+    """Append-only, sequence-indexed press/release history for one keyboard.
+
+    ``events`` is sorted by ``(seq, append order)``. Checkpoints snapshot the
+    held set every ``TAKE_CHECKPOINT_INTERVAL`` events; rebuilding the state
+    after an arbitrary sequence therefore folds at most one interval's worth of
+    events, never the whole session. Each checkpoint is built from its
+    predecessor, so appending stays linear in the number of new events.
+    """
+
+    __slots__ = ("events", "seqs", "checkpoints", "checkpoint_indexes")
+
+    def __init__(self) -> None:
+        self.events: List[_TakeEvent] = []
+        self.seqs: List[int] = []
+        self.checkpoints: List[Dict[VoiceKey, _HeldKey]] = []
+        self.checkpoint_indexes: List[int] = []
+
+    def append(self, event: _TakeEvent) -> None:
+        self.events.append(event)
+        self.seqs.append(event.seq)
+        if len(self.events) % TAKE_CHECKPOINT_INTERVAL == 0:
+            start, held = (
+                (self.checkpoint_indexes[-1], self.checkpoints[-1])
+                if self.checkpoints
+                else (0, {})
+            )
+            self.checkpoints.append(self._fold(start, len(self.events), held))
+            self.checkpoint_indexes.append(len(self.events))
+
+    def state_after(self, seq: int) -> Dict[VoiceKey, _HeldKey]:
+        """Held keys after every event with ``event.seq <= seq``.
+
+        Binary-searches the checkpoint index, so the work is bounded by one
+        checkpoint interval regardless of how long the session is.
+        """
+        limit = bisect.bisect_right(self.seqs, seq)
+        slot = bisect.bisect_right(self.checkpoint_indexes, limit)
+        if slot:
+            start = self.checkpoint_indexes[slot - 1]
+            held = self.checkpoints[slot - 1]
+        else:
+            start, held = 0, {}
+        return self._fold(start, limit, held)
+
+    def events_between(self, after_seq: int, up_to_seq: int) -> List[_TakeEvent]:
+        """Events with ``after_seq < event.seq <= up_to_seq``, in order."""
+        lo = bisect.bisect_right(self.seqs, after_seq)
+        hi = bisect.bisect_right(self.seqs, up_to_seq)
+        return self.events[lo:hi]
+
+    def _fold(
+        self,
+        start: int,
+        stop: int,
+        held: Optional[Dict[VoiceKey, _HeldKey]] = None,
+    ) -> Dict[VoiceKey, _HeldKey]:
+        state = dict(held) if held else {}
+        for event in self.events[start:stop]:
+            key = (event.timbre, event.note)
+            if event.type == "note_on":
+                state[key] = _HeldKey(
+                    timbre=event.timbre,
+                    note=event.note,
+                    velocity=int(event.velocity or 0),
+                    seq=event.seq,
+                )
+            else:
+                state.pop(key, None)
+        return state
+
+
+def _ms_between(head_at: int, at: int) -> int:
+    """Milliseconds from the head, never negative."""
+    return max(0, at - head_at)
 
 
 def replay_commands(entries: List[dict]) -> List[Tuple[int, List[dict]]]:
@@ -169,6 +307,15 @@ class Ensemble:
         # Every token ever issued, to tell "stale" from "never existed".
         self._issued: set[str] = set()
         self._audit: List[dict] = []
+        # keyboard_id -> ordered per-keyboard press/release timeline for takes.
+        self._timelines: Dict[str, _KeyboardTimeline] = {}
+        # Keyboard ids that have ever connected (takes may reference them).
+        self._known_keyboards: set[str] = set()
+        # Accepted seq -> elapsed whole milliseconds since the engine started
+        # (monotonic clock). Take offsets are differences of these values, so
+        # they are exact, reproducible, and recoverable from the audit log.
+        self._elapsed_ms: Dict[int, int] = {}
+        self._mono_start = time.monotonic()
 
     # ------------------------------------------------------------------ util
     def _next_seq(self) -> int:
@@ -214,18 +361,62 @@ class Ensemble:
         commands: List[dict],
         sounding: List[dict],
     ) -> None:
+        accepted_at = time.time()
+        elapsed_ms = int(round((time.monotonic() - self._mono_start) * 1000.0))
+        self._elapsed_ms[seq] = elapsed_ms
         self._audit.append(
             {
                 "seq": seq,
                 "op": op,
                 "connection_id": connection_id,
                 "keyboard_id": keyboard_id,
-                "accepted_at": time.time(),
+                "accepted_at": accepted_at,
+                "elapsed_ms": elapsed_ms,
                 "detail": detail,
                 "commands": commands,
                 "sounding": sounding,
             }
         )
+
+    # ---------------------------------------------------------------- takes
+    def _timeline(self, keyboard_id: str) -> _KeyboardTimeline:
+        timeline = self._timelines.get(keyboard_id)
+        if timeline is None:
+            timeline = self._timelines[keyboard_id] = _KeyboardTimeline()
+        return timeline
+
+    def _note_take_event(
+        self,
+        keyboard_id: str,
+        seq: int,
+        kind: str,
+        timbre: str,
+        note: int,
+        velocity: Optional[int] = None,
+    ) -> None:
+        """Record a physical press/release of this keyboard for its monitor mix.
+
+        This mirrors the *keyboard's own* keys, not the synth's voice edges: a
+        shared press emits no synth ``note_on`` yet this keyboard really is
+        holding the note, and a disconnect emits no synth ``note_off`` while
+        another keyboard still holds the voice yet this keyboard's part stops.
+        """
+        self._timeline(keyboard_id).append(
+            _TakeEvent(
+                seq=seq,
+                type=kind,
+                timbre=timbre,
+                note=note,
+                velocity=velocity,
+            )
+        )
+
+    def _release_take_keys(
+        self, keyboard_id: str, seq: int, held: Dict[VoiceKey, _KeyPress]
+    ) -> None:
+        """Record note_off for every key a connection drops implicitly."""
+        for key in sorted(held):
+            self._note_take_event(keyboard_id, seq, "note_off", key[0], key[1])
 
     @staticmethod
     def _result(
@@ -260,7 +451,11 @@ class Ensemble:
             if old_token is not None:
                 old = self._connections.pop(old_token, None)
                 if old is not None:
+                    released = dict(old.held)
                     commands = self._release_all(old, seq)
+                    # Takeover silences the old connection's monitor part.
+                    self._release_take_keys(keyboard_id, seq, released)
+            self._known_keyboards.add(keyboard_id)
 
             generation = self._generations.get(keyboard_id, 0) + 1
             self._generations[keyboard_id] = generation
@@ -310,7 +505,9 @@ class Ensemble:
         with self._lock:
             conn = self._require_connection(connection_id)
             seq = self._next_seq()
+            released = dict(conn.held)
             commands = self._release_all(conn, seq)
+            self._release_take_keys(conn.keyboard_id, seq, released)
             del self._connections[connection_id]
             if self._keyboards.get(conn.keyboard_id) == connection_id:
                 del self._keyboards[conn.keyboard_id]
@@ -368,6 +565,9 @@ class Ensemble:
                 )
             voice.holders.append(connection_id)
             conn.held[key] = _KeyPress(timbre=timbre, note=note, velocity=velocity)
+            self._note_take_event(
+                conn.keyboard_id, seq, "note_on", timbre, note, velocity
+            )
             sounding = self._sounding()
             self._record(
                 seq,
@@ -411,6 +611,9 @@ class Ensemble:
 
             del conn.held[key]
             commands = self._release_holder(key, connection_id, seq)
+            self._note_take_event(
+                conn.keyboard_id, seq, "note_off", key[0], key[1]
+            )
             sounding = self._sounding()
             self._record(
                 seq,
@@ -482,6 +685,128 @@ class Ensemble:
                 applied=timbre != previous,
                 message=f"timbre {previous!r} -> {timbre!r}",
             )
+
+    # ------------------------------------------------------------------ take
+    def take(self, keyboard_id: str, start_seq: int, end_seq: int) -> dict:
+        """Compile a monitor take for one keyboard over an accepted range.
+
+        ``start_seq`` and ``end_seq`` are *accepted* sequence numbers (an
+        operation was accepted if it appears in ``GET /audit``; rejected ones
+        never advance ``seq``). Both ends are inclusive: the start operation
+        is the segment head, and events caused by the end operation are the
+        last recorded ones. Requires ``1 <= start_seq <= end_seq <= seq``.
+
+        The result is independent of audio playback and of other keyboards'
+        shared presses: it carries the selected keyboard's own timbre,
+        velocity and release times. Compilation is a pure read under the
+        engine lock, so regenerating the same range returns identical output.
+        """
+        with self._lock:
+            if keyboard_id not in self._known_keyboards:
+                raise UnknownKeyboard(f"unknown keyboard {keyboard_id!r}")
+            if start_seq < 1 or end_seq < start_seq or end_seq > self._seq:
+                raise InvalidRange(
+                    f"need 1 <= start_seq <= end_seq <= {self._seq}; got "
+                    f"start_seq={start_seq}, end_seq={end_seq}"
+                )
+            head_ms = self._elapsed_ms.get(start_seq)
+            end_ms = self._elapsed_ms.get(end_seq)
+            if head_ms is None or end_ms is None:
+                raise InvalidRange(
+                    "start_seq/end_seq must be accepted operation sequence numbers"
+                )
+
+            timeline = self._timelines.get(keyboard_id)
+            if timeline is None:
+                # Known keyboard that never pressed a key: an empty take.
+                timeline = _KeyboardTimeline()
+            # Held by this keyboard after the head operation => onsets at 0 ms,
+            # emitted in the order they were pressed (acceptance order).
+            held_at_head = timeline.state_after(start_seq)
+            commands: List[dict] = []
+            for key in sorted(
+                held_at_head, key=lambda k: (held_at_head[k].seq, k)
+            ):
+                press = held_at_head[key]
+                commands.append(
+                    self._take_command(
+                        time_ms=0,
+                        kind="note_on",
+                        timbre=press.timbre,
+                        note=press.note,
+                        velocity=press.velocity,
+                        keyboard_id=keyboard_id,
+                        origin="head",
+                        seq=press.seq,
+                    )
+                )
+
+            # Recorded events after the head through the end operation.
+            for event in timeline.events_between(start_seq, end_seq):
+                commands.append(
+                    self._take_command(
+                        time_ms=_ms_between(head_ms, self._elapsed_ms[event.seq]),
+                        kind=event.type,
+                        timbre=event.timbre,
+                        note=event.note,
+                        velocity=event.velocity,
+                        keyboard_id=keyboard_id,
+                        origin="segment",
+                        seq=event.seq,
+                    )
+                )
+
+            # Anything still held at the end gets a tail release at end time,
+            # in press order so the tail is deterministic.
+            tail_ms = _ms_between(head_ms, end_ms)
+            still_held = timeline.state_after(end_seq)
+            for key in sorted(still_held, key=lambda k: (still_held[k].seq, k)):
+                commands.append(
+                    self._take_command(
+                        time_ms=tail_ms,
+                        kind="note_off",
+                        timbre=key[0],
+                        note=key[1],
+                        velocity=None,
+                        keyboard_id=keyboard_id,
+                        origin="tail",
+                        seq=None,
+                    )
+                )
+
+            return {
+                "keyboard_id": keyboard_id,
+                "start_seq": start_seq,
+                "end_seq": end_seq,
+                "duration_ms": tail_ms,
+                "note_on_count": sum(1 for c in commands if c["type"] == "note_on"),
+                "note_off_count": sum(
+                    1 for c in commands if c["type"] == "note_off"
+                ),
+                "commands": commands,
+            }
+
+    @staticmethod
+    def _take_command(
+        time_ms: int,
+        kind: str,
+        timbre: str,
+        note: int,
+        velocity: Optional[int],
+        keyboard_id: str,
+        origin: str,
+        seq: Optional[int],
+    ) -> dict:
+        return {
+            "time_ms": time_ms,
+            "type": kind,
+            "timbre": timbre,
+            "note": note,
+            "velocity": velocity,
+            "keyboard_id": keyboard_id,
+            "origin": origin,
+            "seq": seq,
+        }
 
     # ----------------------------------------------------------------- state
     def state(self) -> dict:

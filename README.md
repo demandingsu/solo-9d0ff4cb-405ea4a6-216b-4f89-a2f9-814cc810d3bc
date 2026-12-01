@@ -30,8 +30,8 @@ running instance:
 python scripts/smoke_test.py http://localhost:8000
 ```
 
-Tests: `pytest` (14 tests, including concurrent submissions and a seeded
-300-operation replay).
+Tests: `pytest` (23 tests, including concurrent submissions, a seeded
+300-operation replay, and monitor takes).
 
 ## Try it in /docs
 
@@ -51,6 +51,11 @@ Tests: `pytest` (14 tests, including concurrent submissions and a seeded
    the unchanged sounding list, and the new token works normally.
 7. `GET /state`, `GET /audit`, `GET /audit/verify` show the state and prove the
    command log replays into the recorded sounding lists.
+8. `GET /take?keyboard_id=kbd-left&start_seq=1&end_seq=<seq>` returns that
+   keyboard's monitor cue list for the segment: notes it already held at the
+   head sound at `time_ms: 0`, recorded presses/releases follow with
+   millisecond offsets, and notes still held at the end get a `note_off` at
+   `duration_ms`, so the segment plays from silence and finishes silent.
 
 ## API
 
@@ -64,6 +69,7 @@ Tests: `pytest` (14 tests, including concurrent submissions and a seeded
 | GET    | `/state`        | Seq, current timbre, sounding list, live connections |
 | GET    | `/audit`        | Replayable log of accepted operations |
 | GET    | `/audit/verify` | Replay commands, check every recorded snapshot |
+| GET    | `/take`         | Per-keyboard monitor take for an accepted seq range |
 | GET    | `/healthz`      | Liveness (container healthcheck) |
 
 Every accepted operation returns:
@@ -89,6 +95,10 @@ after it. Rejected operations return `seq: null` and never advance the
 sequence: `404 unknown_connection` (token never issued), `409 stale_connection`
 (superseded token), `400 unknown_timbre`; malformed bodies are FastAPI's `422`.
 
+Each `/audit` entry carries `accepted_at` (wall clock) and `elapsed_ms` (whole
+milliseconds since the engine started, monotonic). Take offsets are differences
+of `elapsed_ms`, so a take can also be rebuilt from the audit log alone.
+
 ## Semantics
 
 * A voice is identified by `(timbre, note)`. `note_on` fires for the first
@@ -109,13 +119,63 @@ sequence: `404 unknown_connection` (token never issued), `409 stale_connection`
   operations from a superseded token are refused without touching state, so a
   disconnect/reconnect can never resurrect a note.
 
+## Monitor takes (`GET /take`)
+
+`GET /take?keyboard_id=…&start_seq=…&end_seq=…` compiles one keyboard's part
+for an **accepted** sequence range (both ends inclusive; `1 <= start_seq <=
+end_seq <= seq`, otherwise `400 invalid_range`; an id that never connected is
+`404 unknown_keyboard`). It is the feed the recording engineer monitors, so it
+must be playable from silence and must not inherit the other keyboard's
+holding of a shared voice.
+
+```json
+{
+  "keyboard_id": "kbd-left", "start_seq": 1, "end_seq": 8, "duration_ms": 1520,
+  "note_on_count": 2, "note_off_count": 2,
+  "commands": [
+    {"time_ms": 0, "type": "note_on", "timbre": "grand-piano", "note": 60,
+     "velocity": 90, "keyboard_id": "kbd-left", "origin": "head", "seq": 3},
+    {"time_ms": 410, "type": "note_on", "timbre": "strings", "note": 64,
+     "velocity": 80, "keyboard_id": "kbd-left", "origin": "segment", "seq": 6},
+    {"time_ms": 900, "type": "note_off", "timbre": "grand-piano", "note": 60,
+     "velocity": null, "keyboard_id": "kbd-left", "origin": "segment", "seq": 7},
+    {"time_ms": 1520, "type": "note_off", "timbre": "strings", "note": 64,
+     "velocity": null, "keyboard_id": "kbd-left", "origin": "tail", "seq": null}
+  ]
+}
+```
+
+* `time_ms` is the offset from the segment head (acceptance of `start_seq`);
+  times are non-decreasing and `duration_ms` is the offset of the end
+  operation.
+* **Head**: every key this keyboard still held when the start operation ended
+  gets a `note_on` at `0 ms`, with the timbre/velocity pinned at its original
+  press (`origin: "head"`, `seq` = that press).
+* **Segment**: every press/release this keyboard made after the head through
+  the end operation, in acceptance order (`origin: "segment"`). This includes
+  the keyboard's own key-up on a shared note even though the synth voice keeps
+  sounding for the other keyboard, and the implicit release caused by its
+  disconnect or by a same-id reconnect/takeover (`origin: "segment"`).
+* **Tail**: whatever this keyboard still holds when the end operation is
+  accepted gets a `note_off` at `duration_ms` (`origin: "tail"`, `seq: null`),
+  so the segment finishes silent.
+* A shared voice is rendered per keyboard: each take carries the selected
+  keyboard's own timbre, velocity and release time. Velocity on a head onset
+  is that keyboard's press velocity, not the synth opener's.
+* Takes are pure reads under the engine lock: performance keeps being accepted
+  while you generate them, and the same range compiles to byte-identical
+  output. The per-keyboard timeline is append-only and checkpointed
+  (every `TAKE_CHECKPOINT_INTERVAL` events), so a head lookup and a late range
+  cost O(interval + range), never a rescan of the session.
+
 ## Layout
 
 ```
-app/ensemble.py   state machine: voices, refcounts, tokens, audit/replay
+app/ensemble.py   state machine: voices, refcounts, tokens, audit/replay,
+                  per-keyboard take timelines and the take compiler
 app/models.py     request/response models (served in /docs)
 app/main.py       FastAPI wiring and error mapping
-tests/            HTTP-level tests incl. concurrency and replay
+tests/            HTTP-level tests incl. concurrency, replay and takes
 scripts/          smoke_test.py for a live instance
 Dockerfile, docker-compose.yml
 ```
@@ -124,25 +184,45 @@ Dockerfile, docker-compose.yml
 
 Implemented: attach/detach/takeover, key down/up with velocity, shared-voice
 reference counting, press-pinned timbre, stale-token rejection, sequenced
-audit log with replay verification, OpenAPI docs, Docker/Compose packaging.
+audit log with replay verification, per-keyboard monitor takes over accepted
+sequence ranges (head onsets, ordered segment events, tail releases,
+checkpointed incremental lookup), OpenAPI docs, Docker/Compose packaging.
 
-Verified in this workspace: 14 pytest cases pass (shared voice on/off,
-duplicate press, same-note-two-timbres, timbre pinning, disconnect/reconnect,
-stale rejection, audit replay, concurrent submissions, validation, determinism,
-and a seeded 300-operation randomized session replayed step-by-step into the
-recorded snapshots); the smoke test passed twice against a live uvicorn
-instance; `docker compose config` validates.
+Verified in this workspace (2026-12-01, Python 3.11, dependencies from
+`requirements-dev.txt`):
 
-Not verified here: the image was never built or run, because this sandbox has
-no Docker daemon and no privileges to start one. Run `docker compose up
---build` and the smoke script before relying on the container.
+* `pytest`: 23 tests pass. The original 14 cover shared-voice on/off, duplicate
+  press, same-note-two-timbres, timbre pinning, disconnect/reconnect, stale
+  rejection, audit replay, concurrent submissions, validation, determinism and
+  a seeded 300-operation replay. The 9 new take tests cover a whole-session
+  take, a shared note released first by one keyboard (each keyboard's own
+  release time and velocity), head onsets at 0 ms plus tail release, disconnect
+  and reconnect/takeover silencing the old connection, determinism/read-only
+  behaviour while performance continues, invalid-range/unknown-keyboard
+  rejection, and a late interval that provably folds no more than one
+  checkpoint interval instead of rescanning ~800 events, and a seeded
+  250-operation mixed session whose every take is checked against an
+  independent rebuild from the audit log, plus a same-note/two-timbres take.
+* The smoke test passed against a locally run `uvicorn` instance (without
+  Docker), including the new cross-head shared-note and reconnect take checks.
+* `docker compose config` validates. The image was **not** built or run here:
+  this sandbox has no Docker daemon.
+
+Not verified here: `docker compose up --build` and the container healthcheck.
+Run them before relying on the container image.
 
 ## Known limits
 
 * Single-process, in-memory state: every restart loses connections and audit;
   running multiple workers/replicas would give each its own state (the lock
-  serializes only within one process).
+  serializes only within one process). Takes share this lifetime.
 * Timbres are fixed at startup (`ENSEMBLE_TIMBRES`, comma separated); no
   persistence, auth or rate limiting.
 * `GET /audit` reads the audit from a lock-protected deep copy per request;
-  fine for practice-scale sessions, not an archival log.
+  fine for practice-scale sessions, not an archival log. The per-keyboard take
+  timelines are likewise in memory and unbounded: they keep one small event per
+  key press/release plus one held-set checkpoint per `TAKE_CHECKPOINT_INTERVAL`
+  events. Compilation is O(checkpoint interval + events in range) per call.
+* Take timing uses acceptance time, not the performer's intended tempo, and
+  clock resolution/traffic jitter show up in `time_ms`; it is a faithful
+  reconstruction of what the service accepted, not a quantised musical grid.

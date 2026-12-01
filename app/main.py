@@ -25,6 +25,7 @@ from app.models import (
     RejectResult,
     SetTimbreRequest,
     StateResponse,
+    TakeResponse,
 )
 
 _DEFAULT_TIMBRES = ["grand-piano", "electric-piano", "strings", "organ", "synth-lead"]
@@ -65,15 +66,29 @@ def create_app(
             "* Accepted operations are serialized and applied in `seq` order; "
             "`GET /audit` is a replayable log "
             "(`GET /audit/verify` replays commands and checks snapshots).\n\n"
+            "**Monitor takes**\n"
+            "`GET /take` compiles a recording-engineer cue list for one "
+            "`keyboard_id` over the accepted sequence range `start_seq.."
+            "end_seq` (both inclusive). Notes that keyboard still holds when "
+            "the start operation ends sound at `time_ms: 0`; recorded events "
+            "follow in acceptance order with offsets from the segment head; "
+            "whatever is still held at the end gets a `note_off` at "
+            "`duration_ms`, so playback starts and ends silent. Each note "
+            "uses the selected keyboard's own timbre, velocity and release "
+            "time, even when the two keyboards share a voice. Takes are "
+            "read-only: performance keeps being accepted and generating the "
+            "same range again yields identical output.\n\n"
             "**Errors**\n"
             "* `404 unknown_connection` - token never issued.\n"
             "* `409 stale_connection` - token was superseded by a reconnect or "
             "disconnect; the operation is refused and the sounding list is "
             "returned unchanged.\n"
-            "* `400 unknown_timbre`; schema/validation errors are FastAPI's "
-            "`422` with a `detail` list.\n\n"
+            "* `400 unknown_timbre`; `404 unknown_keyboard` and "
+            "`400 invalid_range` on `/take`; schema/validation errors are "
+            "FastAPI's `422` with a `detail` list.\n\n"
             "Try it in **/docs**: connect two keyboards, press the same note "
-            "from both, release one, change timbre, disconnect, reconnect."
+            "from both, release one, change timbre, disconnect, reconnect, "
+            "then query `/take` for one keyboard."
         ),
         openapi_tags=[
             {"name": "lifecycle", "description": "Connect / disconnect keyboards."},
@@ -176,6 +191,25 @@ def create_app(
     )
     def audit_verify(after_seq: int = Query(default=0, ge=0)) -> dict:
         return engine.audit_verification(after_seq=after_seq)
+
+    @app.get(
+        "/take",
+        response_model=TakeResponse,
+        tags=["inspection"],
+        summary="Per-keyboard monitor take for an accepted sequence range",
+        responses={
+            400: {"model": RejectResult, "description": "Invalid range."},
+            404: {"model": RejectResult, "description": "Unknown keyboard."},
+        },
+    )
+    def take(
+        keyboard_id: str = Query(..., min_length=1, max_length=64),
+        start_seq: int = Query(..., ge=1),
+        end_seq: int = Query(..., ge=1),
+    ) -> dict:
+        return engine.take(
+            keyboard_id=keyboard_id, start_seq=start_seq, end_seq=end_seq
+        )
 
     @app.get("/healthz", include_in_schema=False)
     def healthz() -> dict:

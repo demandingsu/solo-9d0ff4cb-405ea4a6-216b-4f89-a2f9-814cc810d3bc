@@ -105,6 +105,14 @@ class AuditEntry(BaseModel):
     connection_id: Optional[str]
     keyboard_id: Optional[str]
     accepted_at: float
+    elapsed_ms: int = Field(
+        ...,
+        description=(
+            "Whole milliseconds since the engine started (monotonic clock). "
+            "Take offsets are differences of these values, so a take can be "
+            "rebuilt from the audit log alone."
+        ),
+    )
     detail: Dict[str, Any]
     commands: List[Command]
     sounding: List[VoiceState] = Field(
@@ -178,3 +186,59 @@ class StateResponse(BaseModel):
 class AuditResponse(BaseModel):
     seq: int
     entries: List[AuditEntry]
+
+
+TakeOrigin = Literal["head", "segment", "tail"]
+
+
+class TakeCommand(BaseModel):
+    """One cue instruction for the recording engineer's monitor feed.
+
+    ``time_ms`` is the offset from the *segment head*: the acceptance of the
+    requested ``start_seq``. Commands are ordered for playback from silence:
+    every key the selected keyboard still held at the head sounds at 0 ms,
+    recorded presses/releases follow in acceptance order, and releases added at
+    the tail make the segment end silent.
+    """
+
+    time_ms: int = Field(..., ge=0)
+    type: CommandType
+    timbre: str
+    note: int
+    velocity: Optional[int] = Field(
+        default=None, description="Only present for note_on."
+    )
+    keyboard_id: str = Field(
+        ..., description="Keyboard whose press pinned the timbre/velocity."
+    )
+    origin: TakeOrigin = Field(
+        ...,
+        description=(
+            "head: already held when the start operation ended, sounded at "
+            "0 ms. segment: recorded between start_seq (exclusive) and "
+            "end_seq (inclusive). tail: release appended at the segment end "
+            "so playback finishes silent."
+        ),
+    )
+    seq: Optional[int] = Field(
+        default=None,
+        description=(
+            "Acceptance sequence of the operation that caused this change; "
+            "for head onsets the original press (<= start_seq), for tail "
+            "releases null."
+        ),
+    )
+
+
+class TakeResponse(BaseModel):
+    """A per-keyboard monitor take compiled from an accepted sequence range."""
+
+    keyboard_id: str
+    start_seq: int = Field(..., description="Accepted seq of the segment head.")
+    end_seq: int = Field(..., description="Accepted seq of the segment end.")
+    duration_ms: int = Field(
+        ..., description="Time from the segment head to the end operation."
+    )
+    note_on_count: int
+    note_off_count: int
+    commands: List[TakeCommand]

@@ -111,6 +111,119 @@ def main(base: str) -> int:
     check("reconnect issues new generation", again["generation"], left["generation"] + 1)
     check("reconnect issues new token", again["connection_id"] != left["connection_id"], True)
 
+    # --- monitor take: a note one keyboard holds across the segment head ---
+    # smoke-left holds 60 now; start the segment just after that press, so the
+    # take must open it at 0 ms, then release it at the end.
+    take_timbre = call(base, "GET", "/state")[1]["timbre"]
+    _, down_a = call(
+        base, "POST", "/key/down", {"connection_id": again["connection_id"], "note": 60, "velocity": 88}
+    )
+    head_seq = call(base, "GET", "/state")[1]["seq"]
+    _, down_b = call(
+        base, "POST", "/key/down", {"connection_id": again["connection_id"], "note": 64, "velocity": 66}
+    )
+    _, up_b = call(
+        base, "POST", "/key/up", {"connection_id": again["connection_id"], "note": 64}
+    )
+    end_seq = call(base, "GET", "/state")[1]["seq"]
+
+    status, take = call(
+        base,
+        "GET",
+        f"/take?keyboard_id=smoke-left&start_seq={head_seq}&end_seq={end_seq}",
+    )
+    check("take accepted", status, 200)
+    check("take starts at silence with the held note", take["commands"][0]["origin"], "head")
+    check("head onset at 0 ms", take["commands"][0]["time_ms"], 0)
+    check("head keeps its own timbre", take["commands"][0]["timbre"], take_timbre)
+    check("head keeps its own velocity", take["commands"][0]["velocity"], 88)
+    check(
+        "segment events in acceptance order",
+        [(c["type"], c["note"]) for c in take["commands"][1:] if c["origin"] == "segment"],
+        [("note_on", 64), ("note_off", 64)],
+    )
+    check("held note released at the tail", take["commands"][-1]["origin"], "tail")
+    check("tail release note", take["commands"][-1]["note"], 60)
+    check("tail at the segment end", take["commands"][-1]["time_ms"], take["duration_ms"])
+    check("every note has a matching release",
+          take["note_on_count"], take["note_off_count"])
+    check(
+        "times are non-decreasing",
+        [c["time_ms"] for c in take["commands"]] == sorted(c["time_ms"] for c in take["commands"]),
+        True,
+    )
+
+    # Cross-head shared note: both keyboards hold the same note; the head
+    # happens while it is shared, and smoke-left releases first.
+    call(base, "POST", "/key/up", {"connection_id": again["connection_id"], "note": 60})
+    _, right2 = call(base, "POST", "/connect", {"keyboard_id": "smoke-right"})
+    _, shared_left = call(
+        base, "POST", "/key/down", {"connection_id": again["connection_id"], "note": 67, "velocity": 71}
+    )
+    _, shared_right = call(
+        base, "POST", "/key/down", {"connection_id": right2["connection_id"], "note": 67, "velocity": 42}
+    )
+    shared_head = call(base, "GET", "/state")[1]["seq"]
+    _, left_up = call(
+        base, "POST", "/key/up", {"connection_id": again["connection_id"], "note": 67}
+    )
+    shared_end = call(base, "GET", "/state")[1]["seq"]
+    check("shared voice still sounding under the other keyboard",
+          [v["note"] for v in call(base, "GET", "/state")[1]["sounding"]], [67])
+
+    _, left_take = call(
+        base, "GET", f"/take?keyboard_id=smoke-left&start_seq={shared_head}&end_seq={shared_end}"
+    )
+    check("shared head onset velocity is this keyboard's own",
+          left_take["commands"][0]["velocity"], 71)
+    check("this keyboard's shared note stops at its own release",
+          [(c["origin"], c["type"], c["note"]) for c in left_take["commands"]],
+          [("head", "note_on", 67), ("segment", "note_off", 67)])
+    _, right_take = call(
+        base, "GET", f"/take?keyboard_id=smoke-right&start_seq={shared_head}&end_seq={shared_end}"
+    )
+    check("other keyboard's take uses its own velocity",
+          right_take["commands"][0]["velocity"], 42)
+    check("other keyboard still holds it at the end -> tail release",
+          [(c["origin"], c["type"], c["note"]) for c in right_take["commands"]],
+          [("head", "note_on", 67), ("tail", "note_off", 67)])
+
+    # Generating a take is a read: repeat it, and performance still continues.
+    repeat = call(
+        base, "GET", f"/take?keyboard_id=smoke-left&start_seq={shared_head}&end_seq={shared_end}"
+    )[1]
+    check("take is deterministic", repeat, left_take)
+    check("take did not advance seq", call(base, "GET", "/state")[1]["seq"], shared_end)
+
+    _, bad = call(
+        base, "GET", f"/take?keyboard_id=smoke-left&start_seq={shared_end}&end_seq={shared_head}"
+    )
+    check("invalid range rejected", bad["error"], "invalid_range")
+    check("invalid take did not advance seq", call(base, "GET", "/state")[1]["seq"], shared_end)
+
+    # Reconnect while holding a note: the old connection's part is closed.
+    call(base, "POST", "/key/down", {"connection_id": again["connection_id"], "note": 69})
+    _, taken = call(base, "POST", "/connect", {"keyboard_id": "smoke-left"})
+    _, take_after = call(
+        base,
+        "GET",
+        f"/take?keyboard_id=smoke-left&start_seq={shared_end}&end_seq={taken['seq']}",
+    )
+    check("reconnect closes the old connection's held note",
+          take_after["commands"][-1]["type"], "note_off")
+    check("reconnect release is tagged segment",
+          take_after["commands"][-1]["origin"], "segment")
+
+    # Tidy up and restore the starting timbre so the run is repeatable.
+    call(base, "POST", "/disconnect", {"connection_id": right2["connection_id"]})
+    call(
+        base,
+        "POST",
+        "/timbre",
+        {"connection_id": taken["connection_id"], "timbre": initial_timbre},
+    )
+    call(base, "POST", "/disconnect", {"connection_id": taken["connection_id"]})
+
     status, stale = call(
         base,
         "POST",
@@ -129,14 +242,6 @@ def main(base: str) -> int:
     _, verify = call(base, "GET", "/audit/verify")
     check("command replay reproduces snapshots", verify["ok"], True)
 
-    # Restore the starting timbre, then clean up so the run is repeatable.
-    call(
-        base,
-        "POST",
-        "/timbre",
-        {"connection_id": again["connection_id"], "timbre": initial_timbre},
-    )
-    call(base, "POST", "/disconnect", {"connection_id": again["connection_id"]})
     print("smoke test passed")
     return 0
 
